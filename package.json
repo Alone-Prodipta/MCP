@@ -9,12 +9,17 @@
   "license": "ISC",
   "author": "Prodipta Nayeb",
   "type": "module",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "node": "node server.js",
+    "dev": "nodemon server.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "cors": "^2.8.6",
-    "express": "^5.3.0"
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "nodemon": "^3.1.11",
+    "zod": "^4.6.7"
   }
 }
