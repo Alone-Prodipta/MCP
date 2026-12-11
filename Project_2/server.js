@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import cors from "cors";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -17,7 +18,9 @@ dotenv.config({
 });
 
 const app = express();
+const webhookApp = express();
 const PORT = process.env.PORT;
+const WEBHOOK_PORT = Number(process.env.WEBHOOK_PORT || 8001);
 const API_BASE = process.env.API_BASE;
 
 // Gmail OAuth2 configuration
@@ -29,10 +32,33 @@ const GMAIL_SENDER_EMAIL = process.env.GMAIL_SENDER_EMAIL;
 // WhatsApp Cloud API configuration
 const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;
 const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
-const WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || "v21.0";
+const WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || "v27.0";
+const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN;
+const WHATSAPP_APP_SECRET = process.env.WHATSAPP_APP_SECRET;
 
 app.use(express.json());
+webhookApp.use(
+  express.json({
+    verify: (req, res, buffer) => {
+      req.rawBody = Buffer.from(buffer);
+    },
+  }),
+);
 app.use(cors());
+
+function hasValidWhatsAppSignature(req) {
+  const signature = req.get("x-hub-signature-256") || "";
+  const match = /^sha256=([a-f0-9]{64})$/i.exec(signature);
+  if (!WHATSAPP_APP_SECRET || !match || !req.rawBody) return false;
+
+  const expected = createHmac("sha256", WHATSAPP_APP_SECRET)
+    .update(req.rawBody)
+    .digest();
+  const received = Buffer.from(match[1], "hex");
+  return (
+    received.length === expected.length && timingSafeEqual(received, expected)
+  );
+}
 
 /**
  * Helper: Send an email via Gmail REST API (OAuth2)
@@ -84,6 +110,16 @@ async function sendViaWhatsApp({ to, text }) {
   }
 
   const normalizedPhone = to.replace(/[^0-9]/g, "");
+  if (!/^[1-9][0-9]{7,14}$/.test(normalizedPhone)) {
+    throw new Error(
+      "WhatsApp recipient must be an international phone number with country code",
+    );
+  }
+  const messageText = text.trim();
+  if (!messageText) {
+    throw new Error("WhatsApp message text cannot be empty");
+  }
+
   const url = `https://graph.facebook.com/${WHATSAPP_API_VERSION}/${WHATSAPP_PHONE_NUMBER_ID}/messages`;
 
   const response = await fetch(url, {
@@ -99,15 +135,27 @@ async function sendViaWhatsApp({ to, text }) {
       type: "text",
       text: {
         preview_url: false,
-        body: text,
+        body: messageText,
       },
     }),
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const errMsg = data?.error?.message || response.statusText;
-    throw new Error(`WhatsApp API error (${response.status}): ${errMsg}`);
+    const apiError = data?.error || {};
+    const details = [
+      apiError.type ? `type=${apiError.type}` : null,
+      apiError.code != null ? `code=${apiError.code}` : null,
+      apiError.error_subcode != null
+        ? `subcode=${apiError.error_subcode}`
+        : null,
+      apiError.fbtrace_id ? `fbtrace_id=${apiError.fbtrace_id}` : null,
+    ].filter(Boolean);
+    const detailText = details.length ? `; ${details.join(", ")}` : "";
+    const errMsg = apiError.message || response.statusText;
+    throw new Error(
+      `WhatsApp API error (${response.status}): ${errMsg}${detailText}`,
+    );
   }
 
   return data;
@@ -207,7 +255,48 @@ function createMcpServer() {
     },
   );
 
-  // Tool 3: Broadcast post text to both Gmail and WhatsApp simultaneously
+  // Tool 3: Send a text message through WhatsApp Cloud API
+  server.registerTool(
+    "send_whatsapp_message",
+    {
+      description:
+        "Send a text message to an international WhatsApp number through Meta WhatsApp Cloud API",
+      inputSchema: {
+        to: z
+          .string()
+          .trim()
+          .regex(/^\+?[1-9][0-9]{7,14}$/)
+          .describe("Recipient number with country code, e.g. +14155552671"),
+        message: z
+          .string()
+          .trim()
+          .min(1)
+          .max(4096)
+          .describe("Text message to send"),
+      },
+    },
+    async ({ to, message }) => {
+      const result = await sendViaWhatsApp({ to, text: message });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                status: "accepted",
+                messageId: result.messages?.[0]?.id,
+                recipient: result.contacts?.[0]?.wa_id,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  // Tool 4: Broadcast post text to both Gmail and WhatsApp simultaneously
   server.registerTool(
     "send_post_to_gmail_and_whatsapp",
     {
@@ -324,6 +413,60 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok", service: "mcp-server" });
 });
 
+// Meta calls this GET route to verify the webhook callback URL.
+webhookApp.get("/webhook/whatsapp", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const verifyToken = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+
+  if (
+    mode === "subscribe" &&
+    WHATSAPP_VERIFY_TOKEN &&
+    verifyToken === WHATSAPP_VERIFY_TOKEN &&
+    typeof challenge === "string"
+  ) {
+    return res.status(200).type("text/plain").send(challenge);
+  }
+
+  return res.sendStatus(403);
+});
+
+// Meta posts inbound-message and message-status notifications here.
+webhookApp.post("/webhook/whatsapp", (req, res) => {
+  if (!WHATSAPP_APP_SECRET) {
+    return res.status(503).json({ error: "WHATSAPP_APP_SECRET is not configured" });
+  }
+  if (!hasValidWhatsAppSignature(req)) {
+    return res.sendStatus(401);
+  }
+
+  for (const entry of req.body?.entry ?? []) {
+    for (const change of entry.changes ?? []) {
+      for (const status of change.value?.statuses ?? []) {
+        console.info(
+          "WhatsApp message status:",
+          JSON.stringify({
+            messageId: status.id,
+            status: status.status,
+            timestamp: status.timestamp,
+            errors: status.errors?.map((error) => ({
+              code: error.code,
+              title: error.title,
+              details: error.error_data?.details,
+            })),
+          }),
+        );
+      }
+    }
+  }
+
+  return res.sendStatus(200);
+});
+
 app.listen(PORT, () => {
   console.log(`MCP server listening on port ${PORT}`);
+});
+
+webhookApp.listen(WEBHOOK_PORT, () => {
+  console.log(`WhatsApp webhook listening on port ${WEBHOOK_PORT}`);
 });
